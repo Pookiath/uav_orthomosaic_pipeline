@@ -22,5 +22,7 @@ paths:
   # COLMAP_BIN alone would have no effect.
   colmap_bin: ${ORT_ROOT}/third_party/colmap-4.1.0/bin/colmap
 
+  # dataset: DJI_200001011200_001_DemoField   # omit to auto-discover
+
 compose:
   target_gsd_cm: 3.0        # null for native resolution
