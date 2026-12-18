@@ -1,0 +1,187 @@
+# =============================================================================
+# UAV orthomosaic pipeline - default configuration
+#
+# This file lists every parameter with its default value. Do not edit it.
+# Create your own run.yaml containing only the keys you want to override;
+# values are deep-merged on top of these defaults at load time.
+#
+#   python -m ort.run --config run.yaml
+#   python -m ort.run --config run.yaml --set compose.target_gsd_cm=1.0
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# paths
+# -----------------------------------------------------------------------------
+paths:
+  # Parent directory holding one sub-directory per flight dataset.
+  # ${VAR} is expanded from the environment.
+  data_root: ${ORT_ROOT}/data
+
+  # Parent directory for all results. Each dataset gets its own sub-directory,
+  # named after the normalised dataset id (e.g. DJI_200001011200_001).
+  outputs_root: ${ORT_ROOT}/outputs
+
+  # Sub-directory of data_root to process.
+  # null -> auto-discover; fails with a listing if more than one candidate.
+  dataset: null
+
+  # COLMAP executable. Source-built 4.1.0 living in the group-shared project
+  # directory, so every member uses it without recompiling. The binary has its
+  # dependencies baked into its RPATH, so no module needs to be loaded.
+  # Set to null to fall back to $COLMAP_BIN and then to "colmap" on PATH.
+  colmap_bin: ${ORT_ROOT}/third_party/colmap-4.1.0/bin/colmap
+
+  # Scratch space for heavy small-file I/O (SQLite, HDF5).
+  # null -> $SLURM_TMPDIR or $TMPDIR if set, otherwise work in place.
+  # Measured on Nibi: NFS 2.25 ms vs node-local NVMe 0.19 ms per 4K sync write.
+  work_root: null
+
+# -----------------------------------------------------------------------------
+# preflight - Phase 1
+# -----------------------------------------------------------------------------
+preflight:
+  run: true
+  strict: true                  # stop when a fatal check fails
+
+  # Only files whose name contains this substring are handed to COLMAP.
+  # DJI Mavic 3M: "_D" keeps the RGB master and drops the 4 multispectral TIFs.
+  # null -> keep everything. Applied after the health checks, which always
+  # scan the full file set so the blacklist covers all files of one shutter.
+  filename_filter: "_D"
+
+  header_bytes: 262144          # bytes read from each file header to find XMP
+  scan_workers: 8               # thread count for the header scan (I/O bound)
+  sortie_gap_s: 60.0            # time gap above this starts a new sortie
+  seq_conflict_s: 10.0          # timestamp spread inside one event above this
+                                # means duplicate sequence numbers
+  flight_alt_fallback_m: 15.0   # used when XMP has no RelativeAltitude
+  files_per_event: 5            # files produced by one shutter release
+                                # (M3M: 1 RGB + 4 multispectral); null -> mode
+
+  # Gate - batch level, halts the run
+  gps_coverage_min: 0.90
+
+  # Filter - event level, produces the blacklist
+  nadir_tol_deg: 30.0           # keep GimbalPitch in [-120, -60].
+                                # Measured: nadir -90/-89.9, oblique -45/-44.9
+  max_blur_m: 0.03              # motion blur limit as a physical displacement.
+                                # Replaces the old pixel-based limit so that
+                                # changing the output GSD no longer changes
+                                # which photos are dropped.
+  min_margin_deg: 5.0           # margin from pitch to the decision boundary.
+                                # Both measured batches: 15.0 deg. Below 5 means
+                                # the gimbal preset has changed.
+  max_drop_frac: 0.30           # observed: 3.7% and 6.3% on two batches
+
+  # Advisor - batch level, computed on the surviving set
+  min_fwd_overlap: 0.60
+  min_side_overlap: 0.40
+  min_keep_captures: 20
+
+  # Ground coverage gap detection
+  cover_grid_m: 0.5
+  min_cover: 3                  # views per ground cell; SfM needs 3 to triangulate
+  max_hole_frac: 0.02           # observed: intact 0%, 3 flight lines missing 5.3%,
+                                # 16 m radius removed 14%
+
+# -----------------------------------------------------------------------------
+# geopairs - Phase 2
+# -----------------------------------------------------------------------------
+geopairs:
+  overlap_margin: 1.3           # radius multiplier for the GPS candidate test
+
+# -----------------------------------------------------------------------------
+# matching - Phase 3
+# -----------------------------------------------------------------------------
+matching:
+  feature_conf: superpoint_aachen
+  matcher_conf: superglue
+
+  use_roma: false               # dense refinement for weakly matched pairs
+  min_matches_for_refine: 30    # pairs below this go to RoMa
+  roma_min_matches: 4           # gate 1: fewer than this means no overlap
+  roma_gps_dist_factor: 1.0     # gate 2: only pairs closer than
+                                # coverage_radius * this factor
+  roma_fast: true               # 420/560 instead of 560/864, ~2x faster
+  roma_max_matches_per_pair: 1500
+  roma_use_custom_corr: false    # the fused CUDA kernel (fused-local-corr) is
+                                 # ABI-locked to a specific torch build and does
+                                 # not load against torch 2.13 on Nibi
+
+# -----------------------------------------------------------------------------
+# database - Phase 4
+# -----------------------------------------------------------------------------
+database:
+  roma_min_inliers: 50          # MAGSAC pre-check before RoMa matches enter the DB
+  roma_min_inlier_ratio: 0.3
+  roma_keep_cap: 600            # kept matches per pair after the pre-check
+
+# -----------------------------------------------------------------------------
+# mapping - Phase 5
+# -----------------------------------------------------------------------------
+mapping:
+  prior_std_override: null      # null -> derived from the drone profile,
+                                # or e.g. [0.3, 0.3, 0.3]
+
+  # Extra flags passed straight through to pose_prior_mapper. Keys are written
+  # without the leading dashes; values are stringified as given.
+  #
+  # Normally left empty: COLMAP 4.1.1 reconstructs the low-altitude, high-overlap
+  # surveys this pipeline targets using its own defaults. Reach for these only
+  # when the mapper reports "failed to create sparse model" or registers a small
+  # fraction of the images, and change one setting at a time - loosening the
+  # triangulation thresholds makes the mapper accept near-degenerate points and
+  # can leave the reconstruction worse than before.
+  #
+  #   extra_options:
+  #     Mapper.init_min_tri_angle: 4
+  #     Mapper.init_num_trials: 500
+  extra_options: {}
+
+# -----------------------------------------------------------------------------
+# parse - Phase 6
+# -----------------------------------------------------------------------------
+parse:
+  # Fraction of the input images that must be registered before the pipeline
+  # continues. Below this the model has fragmented and the mosaic would have
+  # holes, so it is worth stopping and investigating rather than composing.
+  #
+  # Lower it deliberately when a partial mosaic is still informative, for
+  # example while diagnosing which part of a field failed to reconstruct.
+  #
+  # Observed: a dense canopy of repetitive crop rows registers noticeably worse
+  # than a field with exposed soil, because SuperPoint finds roughly half as many
+  # keypoints (417 against 808 per image) and the periodic rows make the
+  # descriptors ambiguous. Such a survey may legitimately settle around 0.92.
+  min_registration_ratio: 0.95
+
+# -----------------------------------------------------------------------------
+# planes - Phase 7 + 8
+# -----------------------------------------------------------------------------
+planes:
+  local_plane_min_pts: 30       # observations required to fit a local plane,
+                                # otherwise fall back to the global plane
+  local_plane_max_angle_deg: 20 # tilt from the global normal above this is
+                                # treated as a bad fit and falls back
+
+# -----------------------------------------------------------------------------
+# compose - Phase 9 + 10
+# -----------------------------------------------------------------------------
+compose:
+  # Ground sampling distance of the output, in centimetres per pixel.
+  # null -> native resolution (flight altitude / focal length, ~0.4 cm here).
+  # Canvas area scales with the inverse square: 3 cm -> ~40 MB uncompressed,
+  # native -> ~2.3 GB, which approaches the 4 GB classic TIFF limit.
+  target_gsd_cm: 3.0
+
+  tile_size: 4096               # composition tile edge, pixels
+  cache_undistorted: true       # cache undistorted images on disk; costs about
+                                # as much space as the originals but is shared
+                                # across every target_gsd_cm
+  tiff_compression: 5           # 5 = LZW (lossless)
+
+# -----------------------------------------------------------------------------
+# logging
+# -----------------------------------------------------------------------------
+logging:
+  level: normal                 # quiet | normal | verbose

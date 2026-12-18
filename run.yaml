@@ -1,0 +1,28 @@
+# Run configuration for the DRAC shared deployment.
+#
+# Only the keys you want to change need to appear here; everything else falls
+# back to config.default.yaml. Run with:
+#
+#   python -m ort.run --config run.yaml
+#
+# A single value can also be overridden without editing this file:
+#
+#   python -m ort.run --config run.yaml --set compose.target_gsd_cm=1.0
+
+paths:
+  data_root: ${ORT_ROOT}/data
+
+  # Per-user results directory. ${USER} is expanded from the environment, so
+  # every group member writes into their own sub-directory and nobody can
+  # overwrite anybody else's outputs.
+  outputs_root: ${ORT_ROOT}/outputs/${USER}
+
+  # This key must be set here: mapping.resolve_colmap() reads the configuration
+  # first and only falls back to $COLMAP_BIN when the key is null, so exporting
+  # COLMAP_BIN alone would have no effect.
+  colmap_bin: ${ORT_ROOT}/third_party/colmap-4.1.0/bin/colmap
+
+  # dataset: DJI_200001011200_001_DemoField   # omit to auto-discover
+
+compose:
+  target_gsd_cm: 3.0        # null for native resolution
